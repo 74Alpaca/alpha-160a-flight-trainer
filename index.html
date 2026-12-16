@@ -572,11 +572,12 @@ const surf={};
 // ---------- simulation ----------
 const AC={mass:800,S:13,a:4.8,cl0:0.22,aStall:0.2,inc:0.035,cd0:0.025,k:1/12.5,maxT:2200,P:119000*0.55,qRef:1618};
 const FLAPS=[0,10,35],FLAP_CL=[0,0.05,0.35],FLAP_CD=[0,0.006,0.045];
-const st={pos:new V3(),vel:new V3(),q:new THREE.Quaternion(),p:0,r:0,yw:0,thr:0,flap:0,trim:0.15,ground:true,crashed:false,stalled:false,warn:false,dropDir:1,
+const st={pos:new V3(),vel:new V3(),q:new THREE.Quaternion(),p:0,r:0,yw:0,thr:0,flap:0,trim:0.15,ground:true,crashed:false,stalled:false,warn:false,dropDir:1,beta:0,aw:0,spin:false,spinTurns:0,unstallT:0,spinDir:0,spinEnt:0,spinK:0,recT:0,
   brake:0,pbrake:false,ias:0,landing:null,engine:true,fail:false,master:true,pump:true,mag:'BOTH',carb:false,rich:true};
 const inp={elev:0,ail:0,rud:0};
 const prevPos=new V3(),prevQ=new THREE.Quaternion(),rPos=new V3(),rQ=new THREE.Quaternion();
 const _f=new V3(),_u=new V3(),_r=new V3(),_vb=new V3(),_iq=new THREE.Quaternion(),_F=new V3(),_t=new V3(),_ld=new V3(),_dq=new THREE.Quaternion(),_ax=new V3(),_e=new THREE.Euler();
+const _sq=new THREE.Quaternion(),_sq2=new THREE.Quaternion(),_sw=new V3();
 function axes(q=st.q){_f.set(0,0,-1).applyQuaternion(q);_u.set(0,1,0).applyQuaternion(q);_r.set(1,0,0).applyQuaternion(q);}
 const effThr=()=>st.engine&&!st.fail?st.thr:0;
 
@@ -590,7 +591,7 @@ function step(dt){
   let cl=aw>AC.aStall?Math.max(0.55,AC.cl0+AC.a*AC.aStall-2.5*(aw-AC.aStall)):AC.cl0+AC.a*Math.max(-0.25,aw);
   cl+=FLAP_CL[st.flap];
   const stalled=aw>AC.aStall&&V>5;
-  if(stalled&&!st.stalled)st.dropDir=Math.random()<0.5?-1:1;
+  if(stalled&&!st.stalled){const rl=Math.atan2(-_r.y,_u.y);const b=st.yw*4+rl*1.2+inp.rud*0.8+(Math.random()-0.5)*0.8;st.dropDir=b>=0?1:-1;}
   const cd=AC.cd0+AC.k*cl*cl+FLAP_CD[st.flap]+(stalled?0.08:0)+(st.engine?0:0.006);
   _F.set(0,-AC.mass*G,0);
   if(V>0.5){_t.copy(st.vel).divideScalar(V);_ld.crossVectors(_r,_t).normalize();
@@ -598,16 +599,47 @@ function step(dt){
   const T=effThr();
   _F.addScaledVector(_f,T*Math.min(AC.maxT,AC.P/Math.max(V,1))*(rho/1.225)*(st.carb?0.93:1));
   const dmp=0.3+qn,qe=qn+0.12*T;
-  let pa=qe*2.0*(inp.elev+st.trim)-qn*8*alpha-2.5*st.p*dmp;
-  let ra=qn*5*inp.ail-3*st.r*dmp-qn*1.5*beta;
-  let ya=qn*(2*inp.rud+5*beta-0.3*inp.ail)-2*st.yw*dmp-0.15*T*Math.max(0,1-qn*2);
-  if(stalled){const d=aw-AC.aStall;pa-=qn*6*d+qn*0.4;ra+=qn*st.dropDir*30*d;}
+  const eEff=inp.elev+0.8*Math.max(0,inp.elev-0.5);
+  let pa=qe*2.0*(eEff+st.trim)-qn*8*alpha-2.5*st.p*dmp;
+  // in the stall, aileron loses effect and then reverses (down-going aileron stalls that wing further)
+  const sd=stalled?aw-AC.aStall:0,ailEff=1-clamp(sd*20,0,1.8);
+  let ra=qn*5*inp.ail*ailEff-3*st.r*dmp-qn*1.5*beta;
+  let ya=qe*2*inp.rud+qn*(5*beta-0.3*inp.ail)-2*st.yw*dmp-0.15*T*Math.max(0,1-qn*2);
+  if(stalled){
+    pa-=qn*6*sd+qn*0.4;ra+=qn*st.dropDir*30*Math.min(sd,0.09);
+  }
   st.p+=pa*dt;st.r+=ra*dt;st.yw+=ya*dt;
+  // ---- spin model: pro-spin rudder held at the stall -> incipient spin; PARE to recover ----
+  if(!st.spinDir){
+    if(stalled&&Math.abs(inp.rud)>0.7&&Math.sign(inp.rud)===Math.sign(st.yw)&&Math.abs(st.yw)>0.25)st.spinEnt+=dt;else st.spinEnt=Math.max(0,st.spinEnt-dt*2);
+    if(st.spinEnt>0.6){st.spinDir=Math.sign(inp.rud);st.spinK=0;st.recT=0;}
+  } else {
+    const dir=st.spinDir;
+    if(inp.rud*dir<-0.5)st.recT+=dt;else st.recT=Math.max(0,st.recT-dt*0.5);
+    const recovering=st.recT>0.6&&inp.elev<0.3;
+    st.spinK=clamp(st.spinK+(recovering?-1.6:0.7)*dt,0,1);
+    if(st.spinK<=0&&recovering){st.spinDir=0;st.spinEnt=0;}
+    else{
+      const k=st.spinK,Om=2.5*(0.55+0.45*k)*(inp.rud*dir>0.3?1:0.85);st.spinRate=Om*k;
+      const hd=Math.atan2(_f.x,-_f.z);
+      _sq.setFromEuler(_e.set(-0.95,-hd,-dir*0.45,'YXZ')).multiply(_sq2.copy(st.q).invert());
+      if(_sq.w<0){_sq.x*=-1;_sq.y*=-1;_sq.z*=-1;_sq.w*=-1;}
+      const an=2*Math.acos(clamp(_sq.w,-1,1)),sn=Math.sqrt(Math.max(1e-9,1-_sq.w*_sq.w));
+      _sw.set(_sq.x/sn,_sq.y/sn,_sq.z/sn).multiplyScalar(an*1.6);_sw.y+=-dir*Om;
+      _sw.applyQuaternion(_sq2.copy(st.q).invert());
+      const bl=Math.min(1,dt*3)*Math.max(k,0.3);
+      st.p+=(_sw.x-st.p)*bl;st.yw+=(-_sw.y-st.yw)*bl;st.r+=(-_sw.z-st.r)*bl;
+    }
+  }
   _ax.set(st.p,-st.yw,-st.r);const ang=_ax.length();
   if(ang>1e-7){_dq.setFromAxisAngle(_ax.divideScalar(ang),ang*dt);st.q.multiply(_dq).normalize();}
   st.vel.addScaledVector(_F,dt/AC.mass);
   st.pos.addScaledVector(st.vel,dt);
-  st.stalled=stalled&&!st.ground;st.warn=aw>AC.aStall-0.035&&V>8;st.ias=V*Math.sqrt(rho/1.225);
+  st.beta=beta;st.aw=aw;
+  st.spin=!!st.spinDir&&!st.ground;
+  if(st.spin){st.unstallT=0;st.spinTurns+=(st.spinRate||0)*dt/(2*Math.PI);}
+  else if(!stalled){st.unstallT+=dt;if(st.unstallT>3)st.spinTurns=0;}
+  st.stalled=(stalled||st.spin)&&!st.ground;st.warn=aw>AC.aStall-0.035&&V>8;st.ias=V*Math.sqrt(rho/1.225);
   if(st.ias*KT>185){crash('Over Vne: the airframe broke up!');return;}
   const gh=H(st.pos.x,st.pos.z);
   if(st.pos.y-gh<=1.1){
@@ -643,7 +675,7 @@ function telem(q=st.q,p=st.pos){
   if(st.engine&&st.fail)rpm=ias>45?ias*9:0;
   return {ias,alt:p.y*FT,agl:(p.y-1.1-Math.max(0,H(p.x,p.z)))*FT,vs:st.vel.y*FPM,tru,hdg:((tru-MAGVAR)%360+360)%360,
     pitch:Math.asin(clamp(_f.y))/D2R,roll:Math.atan2(-_r.y,_u.y)/D2R,thr:st.thr,flap:st.flap,ground:st.ground,stalled:st.stalled,
-    elev:inp.elev,along:al,offset:of,rpm:Math.max(0,Math.round(rpm))};
+    elev:inp.elev,along:al,offset:of,beta:st.beta/D2R,yw:st.yw/D2R,spin:st.spin,spinTurns:st.spinTurns,rpm:Math.max(0,Math.round(rpm))};
 }
 function startEngine(){
   const miss=[];if(!st.master)miss.push('battery master');if(st.mag!=='BOTH')miss.push('magnetos');if(!st.pump)miss.push('fuel pump');if(!st.rich)miss.push('mixture');
@@ -710,7 +742,7 @@ function place(c){
   clearFX();
   const hd=c.hdg*D2R;st.q.setFromEuler(_e.set(c.pitch||0,-hd,0,'YXZ'));st.pos.copy(c.pos);
   st.vel.set(Math.sin(hd),0,-Math.cos(hd)).multiplyScalar((c.kt||0)/KT);
-  Object.assign(st,{p:0,r:0,yw:0,thr:c.thr||0,flap:c.flap||0,trim:c.trim??0.15,ground:!!c.ground,crashed:false,stalled:false,landing:null,ias:(c.kt||0)/KT,
+  Object.assign(st,{p:0,r:0,yw:0,thr:c.thr||0,flap:c.flap||0,trim:c.trim??0.15,ground:!!c.ground,crashed:false,stalled:false,spin:false,spinTurns:0,unstallT:9,spinDir:0,spinEnt:0,spinK:0,recT:0,landing:null,ias:(c.kt||0)/KT,
     engine:c.engine??true,fail:false,master:c.engine??true,pump:c.engine??true,mag:c.engine===false?'OFF':'BOTH',carb:false,rich:c.engine??true,pbrake:!!c.pbrake});
   prevPos.copy(st.pos);prevQ.copy(st.q);rPos.copy(st.pos);rQ.copy(st.q);camOff=null;msgT=0;msgEl.textContent='';
 }
@@ -904,6 +936,103 @@ function turnTrack(s,x,dir){
   if(x.acc>=350){x.prev=undefined;return true;}
 }
 
+
+// ---------- advanced stalling: instructor demos + your turn ----------
+const ap={
+  spd:(s,v)=>clamp((s.ias-v)*0.045-st.p*0.6,-0.7,0.7),
+  att:(s,p)=>clamp((p-s.pitch)*0.07-st.p*0.7,-1,1),
+  bank:(s,b)=>clamp((b-s.roll)*0.035-st.r*0.35,-1,1),
+  ball:s=>clamp(s.beta*0.25,-1,1),
+  hold:(s,x)=>{if(x.a0===undefined)x.a0=s.alt;return clamp(0.15+(x.a0-s.alt)*0.005-s.vs*0.0008+Math.abs(s.roll)/60*0.3,-0.6,1);},
+  ramp:(s,x,dt,r)=>{if(x.pt===undefined)x.pt=s.pitch;x.pt=Math.min(x.pt+r*dt,25);return ap.att(s,x.pt);},
+};
+let demo=null;
+function startDemo(phases){demo={phases,ph:0,t:0,x:{},done:false};camMode=0;}
+function demoUpdate(dt,s){
+  const P=demo.phases[demo.ph];demo.t+=dt;
+  const c=P.ctl(s,demo.x,dt,demo.t)||{};
+  inp.elev=clamp(c.elev??0);inp.ail=clamp(c.ail??0);inp.rud=clamp(c.rud??0);
+  if(c.thr!==undefined)st.thr=clamp(st.thr+clamp(c.thr-st.thr,-dt*0.9,dt*0.9),0,1);
+  if(c.flap!==undefined)st.flap=c.flap;
+  if((P.dur&&demo.t>=P.dur)||(P.until&&P.until(s,demo.x,demo.t))){demo.ph++;demo.t=0;demo.x.pt=undefined;if(demo.ph>=demo.phases.length)demo.done=true;}
+}
+const demoSay=()=>{const P=demo.phases[Math.min(demo.ph,demo.phases.length-1)];return typeof P.say==='function'?P.say(demo.x):P.say;};
+const DEMOS={
+ approach:[
+  {say:'Approach configuration: full flap, about 30% power, 65 kt, gentle descent. HASELL checks are done.',dur:5,ctl:s=>({elev:ap.spd(s,65),ail:ap.bank(s,0),rud:ap.ball(s),thr:0.3})},
+  {say:'Now let the nose come up, as if you flared far too high. Watch the speed decay and listen for the stall warning…',until:s=>s.stalled,ctl:(s,x,dt)=>({elev:ap.ramp(s,x,dt,2.5),ail:ap.bank(s,0),rud:ap.ball(s),thr:0.3})},
+  {say:'Stall! The nose drops. Recover: ease the stick forward to unload the wing…',dur:0.8,ctl:s=>({elev:-0.35,ail:0,rud:ap.ball(s),thr:1})},
+  {say:'…full power, keep straight with rudder, then raise the nose to the climb attitude.',until:(s,x,t)=>(!s.stalled&&s.ias>62&&s.vs>-100)||t>6,ctl:s=>({elev:ap.att(s,8),ail:s.stalled?0:ap.bank(s,0),rud:ap.ball(s),thr:1})},
+  {say:'Climbing: flap up to 10° and climb away at 70 kt, just like a go-around.',dur:6,ctl:s=>({elev:ap.spd(s,70),ail:ap.bank(s,0),rud:ap.ball(s),thr:1,flap:1})},
+ ],
+ climbTurn:[
+  {say:'Climbing turn to the left: 20° bank, full power, 78 kt.',dur:5,ctl:s=>({elev:ap.spd(s,78),ail:ap.bank(s,-20),rud:ap.ball(s),thr:1})},
+  {say:'Raise the nose further while holding the bank. Watch the speed fall…',until:s=>s.stalled,ctl:(s,x,dt)=>({elev:ap.ramp(s,x,dt,4),ail:ap.bank(s,-20),rud:ap.ball(s),thr:1})},
+  {say:'Stall! The inside wing drops. Do NOT pick it up with aileron: that stalls it further.',dur:0.8,ctl:s=>({elev:-0.4,ail:0,rud:clamp(-st.yw*3),thr:1})},
+  {say:'Stick forward to unstall, rudder to stop the yaw. Only once it is flying, roll level with aileron.',until:(s,x,t)=>(!s.stalled&&s.ias>65&&Math.abs(s.roll)<10)||t>7,
+   ctl:s=>({elev:s.stalled?-0.4:ap.att(s,5),ail:s.stalled?0:ap.bank(s,0),rud:s.stalled?clamp(-st.yw*3):ap.ball(s),thr:1})},
+  {say:'Recovered. Climb away at 78 kt.',dur:4,ctl:s=>({elev:ap.spd(s,78),ail:ap.bank(s,0),rud:ap.ball(s),thr:1})},
+ ],
+ glideTurn:[
+  {say:'Gliding turn to the right: power idle, 30° bank, 75 kt.',dur:5,ctl:s=>({elev:ap.spd(s,75),ail:ap.bank(s,30),rud:ap.ball(s),thr:0})},
+  {say:'Raise the nose to tighten the turn. The speed is bleeding off…',until:s=>s.stalled,ctl:(s,x,dt)=>({elev:ap.ramp(s,x,dt,4),ail:ap.bank(s,30),rud:ap.ball(s),thr:0})},
+  {say:'Stall! Wing drop. Stick forward, rudder to stop the yaw, no aileron yet.',dur:0.8,ctl:s=>({elev:-0.4,ail:0,rud:clamp(-st.yw*3),thr:0.5})},
+  {say:'Unstalled: full power, roll wings level, then stop the descent.',until:(s,x,t)=>(!s.stalled&&s.ias>65&&Math.abs(s.roll)<10&&s.vs>-200)||t>8,
+   ctl:s=>({elev:s.stalled?-0.4:ap.att(s,3),ail:s.stalled?0:ap.bank(s,0),rud:s.stalled?clamp(-st.yw*3):ap.ball(s),thr:1})},
+  {say:'Recovered. Climb away at 78 kt.',dur:4,ctl:s=>({elev:ap.spd(s,78),ail:ap.bank(s,0),rud:ap.ball(s),thr:1})},
+ ],
+ accel:[
+  {say:'Steep turn to the left: roll to 60° bank, add back pressure and power to hold height.',until:(s,x,t)=>s.roll<-55&&t>2||t>8,ctl:(s,x)=>({elev:ap.hold(s,x),ail:ap.bank(s,-60),rud:ap.ball(s),thr:0.95})},
+  {say:'At 60° bank the wing carries 2 g, so the stall speed goes up by about 40%. Now pull harder…',until:(s,x)=>{if(s.stalled){x.sIas=Math.round(s.ias);return true;}},
+   ctl:(s,x,dt)=>{x.e=Math.min(1,(x.e??0.35)+0.3*dt);return {elev:x.e,ail:ap.bank(s,-60),rud:ap.ball(s),thr:0.95};}},
+  {say:x=>`Stalled at ${x.sIas} kt, far above the normal 59 kt! Release the back pressure: it unstalls straight away.`,until:(s,x,t)=>!s.stalled&&t>1.2,ctl:s=>({elev:0,ail:0,rud:clamp(-st.yw*3),thr:0.9})},
+  {say:'Roll wings level and resume normal flight. Lesson: you can stall at any speed if you pull too hard.',dur:5,ctl:s=>({elev:ap.att(s,2),ail:ap.bank(s,0),rud:ap.ball(s),thr:0.7})},
+ ],
+ spin:[
+  {say:'HASELL done, well above 3000 ft. Close the throttle and hold height as the speed decays.',until:s=>s.ias<62,ctl:(s,x)=>({elev:ap.hold(s,x),ail:ap.bank(s,0),rud:ap.ball(s),thr:0})},
+  {say:'At the stall: full LEFT rudder and full back stick. It flicks into an incipient spin…',until:(s,x,t)=>st.spinTurns>=1||t>7,ctl:()=>({elev:1,ail:0,rud:-1,thr:0})},
+  {say:'Recover with PARE: Power idle, Ailerons neutral, Rudder full opposite (right), Elevator forward until the rotation stops.',until:(s,x,t)=>(!s.spin&&!s.stalled&&t>0.5)||t>7,ctl:()=>({elev:-0.6,ail:0,rud:1,thr:0})},
+  {say:'Rotation stopped: centralise the rudder, roll wings level, ease out of the dive, then power on.',until:(s,x,t)=>(s.vs>0&&t>2)||t>10,
+   ctl:s=>({elev:clamp(ap.att(s,5),-0.3,0.55),ail:ap.bank(s,0),rud:ap.ball(s),thr:s.pitch>-10?1:0})},
+ ],
+};
+function tryIt(o){return [
+  {t:'Your turn! HASELL checks first.',enter:()=>{demo=null;place(o.start());flash('Your turn: you have control',2.5);},list:'hasell',c:()=>listDone()},
+  {t:o.setupT,c:o.setup,hold:o.setupHold??3},
+  {t:o.entryT,c:(s,x)=>{if(o.entered?o.entered(s):s.stalled){x.entry=s.alt;x.min=s.alt;x.sIas=Math.round(s.ias);x.maxBank=Math.abs(s.roll);x.ailBad=0;return true;}}},
+  {t:o.recT,c:(s,x)=>{x.maxBank=Math.max(x.maxBank,Math.abs(s.roll));if(st.stalled&&!st.spin&&Math.abs(inp.ail)>0.5)x.ailBad=1;x.turns=Math.max(x.turns||0,st.spinTurns);return o.recovered(s,x);}},
+  {t:o.finT,c:o.fin,hold:2},
+];}
+const advDone=x=>`Stalled at ${x.sIas} kt. Height lost ${Math.round(x.entry-x.min)} ft. Biggest bank after the stall ${Math.round(x.maxBank)}°. `+
+  (x.turns>0.1?`Spin: ${x.turns.toFixed(1)} turns. `:'')+(x.ailBad?'You used aileron while stalled: use rudder to stop the wing drop and only roll once it is flying.':'Good: no aileron while stalled.');
+function advLesson(name,sub,start,demoKey,o){
+  return {name,sub,start,steps:[{t:'Watch the demonstration.',demo:demoKey,c:()=>demo&&demo.done},...tryIt(Object.assign({start},o))],done:advDone};
+}
+const ADV_LESSONS=[
+ advLesson('Advanced stall: approach configuration','Demo, then your turn',()=>({...air(4000,68,0.3,0.14),flap:2}),'approach',{
+  setupT:'Approach configuration: full flap (35°), about 30% power, 60–70 kt descending.',setup:s=>s.flap===2&&s.thr<0.45&&Math.abs(s.ias-65)<6,
+  entryT:'Raise the nose slowly until it stalls.',recT:'Recover: stick forward, full power, keep straight with rudder, then the climb attitude.',
+  recovered:s=>!s.stalled&&s.thr>0.9&&s.vs>0,finT:'Flap to 10° and climb away at 70 kt.',fin:s=>s.flap===1&&s.vs>200}),
+ advLesson('Advanced stall: climbing turn','Wing drop, demo then your turn',()=>air(4000,78,1,0.2),'climbTurn',{
+  setupT:'Climbing turn: full power, 15–25° bank, about 78 kt.',setup:s=>s.thr>0.9&&Math.abs(s.roll)>12&&Math.abs(s.roll)<28&&Math.abs(s.ias-78)<8,
+  entryT:'Keep the bank and raise the nose until it stalls.',recT:'Recover: stick forward, rudder to stop the wing drop (no aileron while stalled), then roll level.',
+  recovered:s=>!s.stalled&&s.ias>62&&Math.abs(s.roll)<15,finT:'Climb away at 78 kt.',fin:s=>s.vs>200}),
+ advLesson('Advanced stall: gliding turn','Power off, 30° bank',()=>air(4000,75,0,0.15),'glideTurn',{
+  setupT:'Gliding turn: power idle, 25–35° bank, 70–80 kt.',setup:s=>s.thr<0.1&&Math.abs(s.roll)>22&&Math.abs(s.roll)<38&&Math.abs(s.ias-75)<6,
+  entryT:'Hold the bank and raise the nose until it stalls.',recT:'Recover: stick forward, rudder to stop the yaw, full power, then roll level.',
+  recovered:s=>!s.stalled&&s.ias>62&&Math.abs(s.roll)<15&&s.thr>0.9,finT:'Stop the descent and climb away at 78 kt.',fin:s=>s.vs>200}),
+ advLesson('Advanced stall: steep turn (accelerated)','Stall at high speed under g',()=>air(4500,105,0.75,0.0),'accel',{
+  setupT:'Steep turn: roll to 50–70° bank, add power and back pressure to hold height.',setup:s=>Math.abs(s.roll)>50&&Math.abs(s.roll)<70,
+  entryT:'Keep the bank and pull back harder until it stalls. Note the airspeed.',recT:'Release the back pressure, then roll wings level.',
+  recovered:s=>!s.stalled&&Math.abs(s.roll)<15,finT:'Back to level flight.',fin:s=>Math.abs(s.vs)<300}),
+ advLesson('Incipient spin and recovery','Full rudder at the stall, then PARE',()=>air(5000,80,0.6,0.1),'spin',{
+  setupT:'Close the throttle and hold height as the speed decays.',setup:s=>s.thr<0.05&&s.ias<70,setupHold:1,
+  entryT:'At the stall: full rudder one way and full back stick.',entered:s=>s.spin,
+  recT:'Let it rotate about one turn, then PARE: Power idle, Ailerons neutral, Rudder full opposite, Elevator forward.',recovered:s=>!s.spin&&!s.stalled&&s.ias>60,
+  finT:'Rudder neutral, wings level, ease out of the dive and climb away at 78 kt.',fin:s=>s.vs>200}),
+];
+{const ff=LESSONS.pop();LESSONS.push(...ADV_LESSONS,ff);}
+
 // ---------- checklist UI ----------
 const cEl=document.getElementById('check'),cName=document.getElementById('cname'),cItems=document.getElementById('citems');
 let clist=null,cIdx=0;
@@ -912,7 +1041,7 @@ function openList(key){clist=key?CHECKS[key]:null;cIdx=0;ctlFree.reset();cEl.sty
   [...cItems.children].forEach((li,i)=>{li.firstChild.textContent=clist.items[i].t;li.lastChild.textContent=clist.items[i].v;li.addEventListener('click',()=>{if(i===cIdx)tick();});});
   drawList();}
 function drawList(){if(!clist)return;[...cItems.children].forEach((li,i)=>{li.className=i<cIdx?'done':i===cIdx?'cur':'';});const c=cItems.children[cIdx];if(c)c.scrollIntoView({block:'nearest'});}
-function tick(){if(!clist||cIdx>=clist.items.length)return;const it=clist.items[cIdx];
+function tick(){if(demo&&!demo.done){demo.done=true;return;}if(!clist||cIdx>=clist.items.length)return;const it=clist.items[cIdx];
   if(it.need&&!it.need()){flash(it.hint||`${it.t}: not yet`,2.5);return;}
   if(it.act&&it.act()===false)return;cIdx++;drawList();}
 const listDone=()=>clist&&cIdx>=clist.items.length;
@@ -921,11 +1050,11 @@ const listDone=()=>clist&&cIdx>=clist.items.length;
 let lesson=null,stepI=0,holdT=0,lx={},lessonDone=false;
 const lEl=document.getElementById('lesson'),lName=document.getElementById('lname'),lText=document.getElementById('ltext'),lProg=document.getElementById('lprog');
 function startLesson(i){
-  lesson=LESSONS[i];cg=null;setPath(null);openList(null);place(lesson.start());
+  lesson=LESSONS[i];cg=null;setPath(null);openList(null);demo=null;place(lesson.start());
   stepI=0;holdT=0;lx={err:0};lessonDone=false;
   lEl.style.display=lesson.steps.length?'block':'none';lName.textContent=lesson.name;enterStep();closeMenu();
 }
-function enterStep(){const s=lesson.steps[stepI];if(s&&'list'in s)openList(s.list);else if(s&&!clist)openList(null);}
+function enterStep(){const s=lesson.steps[stepI];if(!s)return;if(s.enter)s.enter();if(s.demo)startDemo(DEMOS[s.demo]);if('list'in s)openList(s.list);else if(!clist)openList(null);}
 function lessonUpdate(dt,s){
   if(!lesson||!lesson.steps.length)return;
   if(lx.entry!==undefined)lx.min=Math.min(lx.min,s.alt);
@@ -939,6 +1068,7 @@ function lessonUpdate(dt,s){
     enterStep();flash('✓',0.7);}}
   else holdT=0;
   const cur=lesson.steps[stepI];lText.textContent=typeof cur.t==='function'?cur.t():cur.t;
+  if(cur.demo&&demo&&!demo.done){lText.textContent='▶ '+demoSay();lProg.textContent='Demonstration: the instructor has control. ■ / Enter to skip.';return;}
   lProg.textContent=`Step ${stepI+1} of ${lesson.steps.length}`+(cur.hold?` · hold ${Math.min(cur.hold,holdT).toFixed(0)}/${cur.hold} s`:'')+(lx.status?' · '+lx.status:'');
 }
 
@@ -1369,6 +1499,7 @@ function frame(now){
   requestAnimationFrame(frame);
   const dt=Math.min(0.05,(now-last)/1000);last=now;
   readInput(dt);
+  if(demo&&!demo.done&&!paused&&!st.crashed)demoUpdate(dt,telem());
   if(!paused&&!st.crashed){acc+=dt;while(acc>=HSTEP){prevPos.copy(st.pos);prevQ.copy(st.q);step(HSTEP);acc-=HSTEP;if(st.crashed)break;}}
   const a=st.crashed?1:clamp(acc/HSTEP,0,1);
   rPos.lerpVectors(prevPos,st.pos,a);rQ.copy(prevQ).slerp(st.q,a);
