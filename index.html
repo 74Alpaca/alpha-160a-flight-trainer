@@ -23,7 +23,7 @@ html,body{margin:0;height:100%;overflow:hidden;background:#8ab8e6;font:15px/1.4 
 #check li.cur{background:#284c78;outline:2px solid #ffcc33}
 #check li b{font-weight:600;white-space:nowrap}
 #msg{position:fixed;top:34%;left:50%;transform:translate(-50%,-50%);font-size:30px;font-weight:700;text-align:center;text-shadow:0 2px 10px #000;pointer-events:none;width:90%}
-#pad{position:fixed;top:12px;right:12px;font-size:12px;background:rgba(10,20,35,.65);padding:5px 9px;border-radius:8px}
+#pad{position:fixed;top:12px;right:12px;font-size:12px;white-space:pre-line;max-width:46vw;z-index:20;background:rgba(10,20,35,.65);padding:5px 9px;border-radius:8px}
 #map{position:fixed;top:44px;right:12px;border-radius:10px;border:2px solid rgba(255,255,255,.6);box-shadow:0 4px 14px rgba(0,0,0,.35)}
 #menu{position:fixed;inset:0;background:rgba(8,16,30,.9);display:flex;align-items:flex-start;justify-content:center;overflow:auto}
 #menu .box{max-width:800px;width:92%;padding:20px 0}
@@ -1119,12 +1119,34 @@ addEventListener('keydown',e=>{unlockAudio();if(!keys[e.code])edge(e.code);keys[
   if(['Space','ArrowUp','ArrowDown','ArrowLeft','ArrowRight','Enter'].includes(e.code))e.preventDefault();});
 addEventListener('keyup',e=>{keys[e.code]=false;});
 const padEl=document.getElementById('pad');
+// Controller choice: skip extra devices some systems list for one controller (motion sensors,
+// touchpad, virtual pads with few buttons) and prefer the browser's standard layout.
+let padBlocked=false,padTest=false,padTxt='';
+padEl.style.cursor='pointer';padEl.title='Click to show the controller test';
+padEl.addEventListener('click',()=>{padTest=!padTest;});
+function pickPad(){
+  let pads=[];
+  try{pads=navigator.getGamepads?[...navigator.getGamepads()]:[];padBlocked=false;}catch(e){padBlocked=true;return null;}
+  const live=pads.filter(g=>g&&g.connected&&g.buttons.length>=10&&g.axes.length>=2);
+  return live.find(g=>g.mapping==='standard')||live[0]||null;
+}
+function setPadText(t){if(t!==padTxt){padTxt=t;padEl.textContent=t;}}
+function padLabel(gp){
+  if(padBlocked)return 'Controller blocked inside this page: open the game in its own browser tab';
+  if(!gp)return 'Controller: not detected (press any button)';
+  let t='Controller: '+gp.id.slice(0,38);
+  if(gp.mapping!=='standard')t+=' · unusual button layout: try Chrome or Edge';
+  if(padTest){
+    t+='\nlayout: '+(gp.mapping||'none')+'\naxes: '+gp.axes.map(v=>v.toFixed(2)).join(' ')+
+      '\npressed: '+(gp.buttons.map((x,i)=>x.pressed?i:-1).filter(i=>i>=0).join(' ')||'none');
+  }
+  return t;
+}
 function readInput(dt){
-  const pads=navigator.getGamepads?[...navigator.getGamepads()]:[];
-  const gp=pads.find(g=>g&&g.connected);
+  const gp=pickPad();
+  setPadText(padLabel(gp));
   let elev=0,ail=0,rud=0,thrD=0,brake=0,look=0;
   if(gp){
-    padEl.textContent='Controller: '+gp.id.slice(0,38);
     const a=gp.axes,b=gp.buttons;
     const dz=v=>Math.abs(v)<0.08?0:(v-Math.sign(v)*0.08)/0.92,ex=v=>0.45*v+0.55*v*v*v;
     ail=ex(dz(a[0]||0));elev=ex(dz(a[1]||0));look=dz(a[2]||0);thrD=-dz(a[3]||0);
